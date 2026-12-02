@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.env
+.env.*
+.venv*/
+.libero/
+deps/
+runs/
+models/
+*.safetensors
+*.pt
+*.pth

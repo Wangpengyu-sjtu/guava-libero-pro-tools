@@ -1,0 +1,28 @@
+diff --git a/guava/scripts/sam3_server.py b/guava/scripts/sam3_server.py
+--- a/guava/scripts/sam3_server.py
++++ b/guava/scripts/sam3_server.py
+@@ -12,6 +12,8 @@ import base64
+ import functools
+ import io
+ import logging
++import os
++from pathlib import Path
+ from typing import Any
+ 
+ import numpy as np
+@@ -172,7 +174,14 @@ def main(
+     try:
+         from sam3.model_builder import build_sam3_image_model
+         from sam3.model.sam3_image_processor import Sam3Processor
+-        model = build_sam3_image_model()
++        checkpoint = os.environ.get("GUAVA_SAM3_CHECKPOINT")
++        if checkpoint:
++            path = Path(checkpoint)
++            if not path.is_file():
++                raise FileNotFoundError(path)
++            model = build_sam3_image_model(checkpoint_path=str(path), load_from_HF=False)
++        else:
++            model = build_sam3_image_model()
+         if hasattr(model, "to"):
+             model = model.to(device)
+         _PROCESSOR = Sam3Processor(model, confidence_threshold=0.0)

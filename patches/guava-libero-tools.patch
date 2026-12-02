@@ -1,0 +1,130 @@
+diff --git a/guava/collection/trajectory.py b/guava/collection/trajectory.py
+index 59ced2a..876d328 100644
+--- a/guava/collection/trajectory.py
++++ b/guava/collection/trajectory.py
+@@ -166,7 +166,9 @@ def _fmt_tool_result(tool_name: str, tool_args: dict, raw_result: str) -> str:
+     if tool_name == "grasp":
+         if raw_result == "grasped":
+             return "Closed gripper — object grasped."
+-        return "Closed gripper fully — no object grasped."
++        if raw_result == "closed":
++            return "Closed gripper fully — no object grasped."
++        return raw_result
+     if tool_name == "release":
+         return "Opened gripper fully."
+     if tool_name == "rotate":
+diff --git a/guava/inference/xml_tool_parser.py b/guava/inference/xml_tool_parser.py
+index c41feb5..4732ec4 100644
+--- a/guava/inference/xml_tool_parser.py
++++ b/guava/inference/xml_tool_parser.py
+@@ -66,7 +66,8 @@ def parse(response: str) -> dict[str, Any]:
+     thinking = think_match.group(1).strip() if think_match else None
+ 
+     tool_call = None
+-    tc_match = _TOOL_CALL_RE.search(response)
++    public = _THINK_RE.sub("", response)
++    tc_match = _TOOL_CALL_RE.search(public)
+     if tc_match:
+         tc_inner = tc_match.group(1).strip()
+         # v5 training stores tool_call body as JSON: `{"name": "...", "arguments": {...}}`.
+@@ -97,13 +98,10 @@ def parse(response: str) -> dict[str, Any]:
+             }
+             tool_call = {"name": name, "arguments": arguments}
+ 
+-    finished = bool(_FINISHED_RE.search(response))
+-
+     # Strip out structured blocks; what's left is free-form text the model
+     # sometimes emits between </think> and <tool_call> or after the tool call.
+-    text_only = _THINK_RE.sub("", response)
+-    text_only = _TOOL_CALL_RE.sub("", text_only)
+-    raw_text = text_only.strip()
++    raw_text = _TOOL_CALL_RE.sub("", public).strip()
++    finished = bool(_FINISHED_RE.search(raw_text))
+ 
+     return {
+         "thinking": thinking,
+diff --git a/guava/perception/sam3.py b/guava/perception/sam3.py
+index 6b251ea..11ec682 100644
+--- a/guava/perception/sam3.py
++++ b/guava/perception/sam3.py
+@@ -18,6 +18,16 @@ class SAM3Solver:
+ 
+     def get_mask(self, prompt: str, rgb: np.ndarray) -> np.ndarray:
+         """Return the best boolean mask (H×W) for the given text prompt."""
++        mask, _ = self.get_candidates(prompt, rgb)[0]
++        if self._debug_dir is not None:
++            from scipy.ndimage import distance_transform_edt
++            dist = distance_transform_edt(mask)
++            v, u = np.unravel_index(np.argmax(dist), dist.shape)
++            _save_debug_overlay(rgb, mask, int(u), int(v), prompt, self._debug_dir)
++        return mask
++
++    def get_candidates(self, prompt: str, rgb: np.ndarray, *, top_k=1) -> list[tuple[np.ndarray, float]]:
++        """Return nonempty masks in descending confidence order."""
+         import base64, io
+         from PIL import Image
+         buf = io.BytesIO()
+@@ -26,25 +36,16 @@ class SAM3Solver:
+ 
+         resp = requests.post(
+             f"{self.url}/segment",
+-            json={"image_b64": b64, "text_prompt": prompt},
++            json={"image_b64": b64, "text_prompt": prompt, "top_k": top_k},
+             timeout=30.0,
+         )
+         resp.raise_for_status()
+         masks = resp.json().get("masks", [])
+-        if not masks:
+-            raise RuntimeError(f"SAM3 found no objects matching '{prompt}'")
+-        best = max(masks, key=lambda m: m.get("score", 0.0))
+-        mask = np.array(best["mask"], dtype=bool)
+-        if not mask.any():
+-            raise RuntimeError(f"SAM3 mask for '{prompt}' is empty")
+-
+-        if self._debug_dir is not None:
+-            from scipy.ndimage import distance_transform_edt
+-            dist = distance_transform_edt(mask)
+-            v, u = np.unravel_index(np.argmax(dist), dist.shape)
+-            _save_debug_overlay(rgb, mask, int(u), int(v), prompt, self._debug_dir)
+-
+-        return mask
++        rows = [(np.asarray(item["mask"], dtype=bool), float(item.get("score", 0.0))) for item in masks]
++        candidates = [(mask, score) for mask, score in rows if mask.shape == rgb.shape[:2] and mask.any()]
++        if not candidates:
++            raise RuntimeError(f"SAM3 found no usable masks matching '{prompt}'")
++        return sorted(candidates, key=lambda item: item[1], reverse=True)
+ 
+     def get_position(
+         self,
+diff --git a/guava/tools/tools.py b/guava/tools/tools.py
+index 824b068..dd2ea5c 100644
+--- a/guava/tools/tools.py
++++ b/guava/tools/tools.py
+@@ -35,6 +35,8 @@ class ToolContext:
+     # Diagnostic only; model-visible feedback merges blocked into grasped.
+     last_grasp_feedback_raw: str | None = None
+     model_z_offset: float = 0.0
++    grasp_executor: Any = None
++    align_top_target: Any = None
+ 
+ 
+ def _encode(rgb: np.ndarray) -> str:
+@@ -823,6 +825,9 @@ def grasp(ctx: ToolContext, target: str) -> str:
+ 
+     goal, perturbed = _branch_grasp_target(ctx, np.asarray([cx, cy, cz]))
+     approach = goal + np.array([0, 0, top_z + _GRASP_APPROACH_CLEARANCE - cz])
++    if ctx.grasp_executor is not None:
++        ctx.grasp_perturbation_applied = perturbed
++        return ctx.grasp_executor(target, pc, goal, approach, quat)
+     ctx.arm.move(approach.tolist(), quat)
+     ctx.arm.move(goal.tolist(), quat)
+     ctx.grasp_perturbation_applied = perturbed
+@@ -876,6 +881,8 @@ def align(ctx: ToolContext, target_name: str, position: str, clearance: str) ->
+     target_pos = _compute_align_target(
+         pc_segment, position, _CLEARANCE_M[clearance], ctx.last_pose_mat, current_z
+     )
++    if position == "top" and ctx.align_top_target is not None:
++        target_pos = ctx.align_top_target(mask, target_name, target_pos, _CLEARANCE_M[clearance])
+ 
+     if ctx.bbox_debug_dir is not None:
+         mins_cam = pc_segment.min(axis=0)
