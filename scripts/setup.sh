@@ -2,8 +2,8 @@
 set -euo pipefail
 
 root="$(cd -- "$(dirname -- "$0")/.." && pwd)"
-if [[ $# != 1 || ! -f "$1" ]]; then
-    echo "Usage: bash scripts/setup.sh /path/to/sam3.pt" >&2
+if [[ $# -lt 1 || $# -gt 2 || ! -f "$1" ]]; then
+    echo "Usage: bash scripts/setup.sh /path/to/sam3.pt [guava-checkout]" >&2
     exit 2
 fi
 sam_checkpoint="$(realpath "$1")"
@@ -39,16 +39,15 @@ checkout() {
     fi
 }
 
-checkout https://github.com/hdacnw/guava-release.git 8eeed908bef4fb63c8bfc7c4e2fa2f5684eb067f "$GUAVA_REPO"
+if [[ $# == 2 ]]; then
+    GUAVA_REPO="$(cd -- "$2" && pwd)"
+else
+    checkout https://github.com/hdacnw/guava-release.git 8eeed908bef4fb63c8bfc7c4e2fa2f5684eb067f "$GUAVA_REPO"
+fi
+bash "$root/scripts/install-tools.sh" "$GUAVA_REPO"
 checkout https://github.com/Zxy-MLlab/LIBERO-PRO.git eafdb809426b13153aa1e4c42d6601844217dfec "$LIBERO_PRO_ROOT"
 checkout https://github.com/ARISE-Initiative/robosuite.git a498b087d4bc5a3981e3d27030d09bc537a537f3 "$robosuite"
 git -C "$GUAVA_REPO" submodule update --init third_party/robosuite third_party/sam3
-for patch in "$root/patches/"*.patch; do
-    if ! git -C "$GUAVA_REPO" apply --reverse --check "$patch" 2>/dev/null; then
-        git -C "$GUAVA_REPO" apply "$patch"
-    fi
-done
-cp "$root/overlay/guava/tools/libero_skills.py" "$GUAVA_REPO/guava/tools/"
 
 uv run --no-project --python 3.11 "$GUAVA_REPO/scripts/setup_sam3_compat.py"
 for group in eval sam3 serve; do
@@ -75,7 +74,7 @@ export GUAVA_SAM3_CHECKPOINT="$sam_checkpoint"
 export LIBERO_CONFIG_PATH="$root/.libero"
 export PYTHONPATH="$robosuite:$LIBERO_PRO_ROOT:$GUAVA_REPO"
 export MUJOCO_GL=egl OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-"$GUAVA_EVAL" "$root/src/prepare-libero.py" "$LIBERO_PRO_ROOT" "$dataset"
+"$GUAVA_EVAL" "$GUAVA_REPO/scripts/libero_pro/prepare-libero.py" "$LIBERO_PRO_ROOT" "$dataset"
 {
     for key in GUAVA_REPO LIBERO_PRO_ROOT GUAVA_EVAL GUAVA_SAM3 GUAVA_SERVE GUAVA_WEIGHTS \
                GUAVA_SAM3_CHECKPOINT LIBERO_CONFIG_PATH PYTHONPATH MUJOCO_GL \
