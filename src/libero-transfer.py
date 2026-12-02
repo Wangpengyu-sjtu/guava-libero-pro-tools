@@ -22,6 +22,7 @@ from guava.robot.arm import RobotArm
 from guava.sim.env import RoboEnv
 from guava.tools import tools
 from guava.tools.libero_skills import LiberoSkills
+from libero_state import load_initial_states
 
 
 class LiberoEnv(RoboEnv):
@@ -34,7 +35,7 @@ class LiberoEnv(RoboEnv):
         bddl = Path(get_libero_path("bddl_files")) / task.problem_folder / task.bddl_file
         language = re.search(r"\(:language\s+(.*?)\)", bddl.read_text(), re.DOTALL | re.I)
         self.instruction = language[1].strip() if language else task.language
-        self.initial_states = suite.get_task_init_states(task_id)
+        self.initial_states = load_initial_states(get_libero_path("init_states"), task)
         if len(self.initial_states) == 0:
             raise RuntimeError(f"No benchmark initial states for {suite_name}/{task_id}")
         self.bddl = bddl
@@ -126,7 +127,6 @@ class MujocoIK:
         self.jac_rot = np.zeros((3, self.model.nv))
         self.calls = []
         self.multistart = False
-        self.retry_live_seed = False
 
     def sync(self):
         self.data.qpos[:] = self.sim.data.qpos
@@ -147,11 +147,7 @@ class MujocoIK:
         best_error = float("inf")
         best = np.array(current_joints, copy=True)
         seeds = [best]
-        if self.retry_live_seed:
-            live = self.env.joint_positions()
-            if not np.allclose(live, best, atol=1e-8, rtol=0):
-                seeds.append(live)
-        if (self.multistart and terminal) or self.retry_live_seed:
+        if self.multistart and terminal:
             home = getattr(self, "home", self.limits.mean(axis=1))
             for deviation in (0.0, -0.8, 0.8):
                 seed = np.array(home, copy=True)
@@ -165,13 +161,6 @@ class MujocoIK:
             translation = np.linalg.norm(target_pos - pos)
             orientation = Rotation.from_matrix(target_rot @ rot.T).magnitude()
             cost = float(np.hypot(translation, 0.25 * orientation))
-            if self.retry_live_seed:
-                accurate = translation <= .005 and orientation <= np.deg2rad(2)
-                if accurate:
-                    best = joints
-                    break
-                if attempts > 1:
-                    continue
             if cost < best_error:
                 best_error, best = cost, joints
             if translation < 0.001 and orientation < 0.005:
@@ -267,12 +256,12 @@ def tcp_waypoints(start, target, start_rotation, target_rotation):
 
 
 class CartesianLiberoArm(ObservedRobotArm):
-    """Track the native TCP with optional fixture avoidance for direct moves."""
+    """Track the requested TCP pose with optional fixture avoidance for direct moves."""
 
     def __init__(self, env, ik_solver, cfg, *, efficient_waypoints=False):
         super().__init__(env, ik_solver, cfg)
         if np.any(self._tcp_offset):
-            raise ValueError("Cartesian transfer uses the native grip-site origin")
+            raise ValueError("LIBERO-PRO uses the native grip-site origin")
         self.motions = []
         self.efficient_waypoints = efficient_waypoints
         self.plan_direct_move = False
@@ -460,8 +449,8 @@ class CartesianLiberoArm(ObservedRobotArm):
         # imperfect route. Retain the nearest candidate instead of scoring it.
         return ranked[0][1]
 
-    def _grasp_joint_detour(self, start, goal, *, prefer_direct=False):
-        """Search for a collision-free connection to a fixed joint endpoint."""
+    def _grasp_joint_detour(self, start, goal):
+        """Search for a collision-free connection to a fixed pregrasp pose."""
         self.ik.sync()
         initial = self._fixture_contacts(start)
         if self._fixture_contacts(goal):
@@ -474,9 +463,6 @@ class CartesianLiberoArm(ObservedRobotArm):
                     self._fixture_contacts(a + (step / count) * (b - a)).items())
                 for step in range(1, count + 1)
             )
-
-        if prefer_direct and clear(start, goal):
-            return [goal.tolist()]
 
         def branch(nodes, index):
             path = []

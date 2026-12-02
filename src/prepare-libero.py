@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 import yaml
+from libero_state import load_initial_states
 
 
 def main():
@@ -51,7 +52,7 @@ def main():
                 bddl = paths["bddl_files"] / task.problem_folder / task.bddl_file
                 if not bddl.is_file():
                     raise FileNotFoundError(bddl)
-                count = len(suite.get_task_init_states(task_id))
+                count = len(load_initial_states(paths["init_states"], task))
                 if count < 50:
                     raise ValueError(f"{suite_name}/{task_id}: only {count} initial states.")
                 catalog.append({"suite": suite_name, "task": task_id, "num_states": count})
